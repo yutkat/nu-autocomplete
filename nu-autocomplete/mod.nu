@@ -3,7 +3,7 @@
 # `use nu-autocomplete` only defines commands; nothing changes until
 # `nu-autocomplete enable` is run.
 
-use keybindings.nu [MENU AUTO_MENU DEFAULT_ACCEPT_KEYS auto-menu cached-generate history-first-source is-ours parse-accept-keys]
+use keybindings.nu [MENU AUTO_MENU DEFAULT_ACCEPT_KEYS auto-menu cached-generate completion-source is-ours parse-accept-keys]
 
 # Completion settings applied on enable: no lone-candidate auto-insert, no
 # common-prefix auto-insert, and an open menu closes when the line is emptied.
@@ -54,19 +54,25 @@ def current-menu []: nothing -> record {
 # defines the menu `nu_autocomplete_menu` (a copy of `ide_completion_menu`
 # that shows no selection), sets `completions.quick`, `completions.partial` and
 # `completions.persistent_menus` to false and `color_config.selection` to
-# `{attr: n}`. With SQLite history, both menus get a source that lists the
-# history hint first, unless `--no-history-hint` is given or
-# `ide_completion_menu` has a source of its own.
+# `{attr: n}`. Unless `ide_completion_menu` has a source of its own, both
+# menus get a source that lists path candidates for a path whose last
+# component is empty (`ls `, `ls ~/Downloads/`) newest modified first (unless
+# `--path-sort alphabetical` is given) and, with SQLite history, the history
+# hint first (unless `--no-history-hint` is given).
 # Running it again replaces the previous installation instead of adding
 # duplicates.
 export def --env enable [
     --trigger: string = "all" # Keys that open the menu: 'all' (letters, digits, ASCII symbols, Space) or 'space'
     --accept-keys: list<string> # Keys that accept the selected candidate besides Enter (default: [ctrl+y]); in Vi insert, include 'enter' to make Enter accept
     --no-history-hint # Do not list the SQLite history hint as the first candidate
+    --path-sort: string = "modified" # Order of path candidates for an empty last component: 'modified' (newest first) or 'alphabetical' (Nushell's order)
 ]: nothing -> nothing {
     let accept_keys = $accept_keys | default $DEFAULT_ACCEPT_KEYS
     if $trigger not-in [all space] {
         error make {msg: $"unknown trigger set '($trigger)'; expected 'all' or 'space'"}
+    }
+    if $path_sort not-in [modified alphabetical] {
+        error make {msg: $"unknown path sort '($path_sort)'; expected 'modified' or 'alphabetical'"}
     }
     # Fails on an invalid key spec before anything is changed.
     parse-accept-keys $accept_keys | ignore
@@ -77,8 +83,10 @@ export def --env enable [
 
     # `AUTO_MENU` is derived from the current `MENU`. Menus cannot be removed
     # again; disable leaves it defined but unused.
-    let history_hint = not $no_history_hint and $env.config.history.file_format == "sqlite" and (current-menu).source? == null
-    let menu = if $history_hint { current-menu | merge {source: (history-first-source)} } else { current-menu }
+    let free = (current-menu).source? == null
+    let history_hint = $free and not $no_history_hint and $env.config.history.file_format == "sqlite"
+    let source = $history_hint or ($free and $path_sort == modified)
+    let menu = if $source { current-menu | merge {source: (completion-source $path_sort --history-hint=$history_hint)} } else { current-menu }
     set-menus [$menu ($menu | auto-menu)]
 
     let others = $env.config.keybindings | where {|kb| not ($kb | is-ours) }
@@ -105,6 +113,8 @@ export def --env enable [
         saved_completions: ($changed | reduce --fold {} {|s, acc| $acc | insert $s.key ($current | get $s.key) })
         saved_selection: $saved_selection
         history_hint: $history_hint
+        path_sort: $path_sort
+        source: $source
         skipped: $generated.skipped
     }
 }
@@ -138,7 +148,8 @@ export def --env disable []: nothing -> nothing {
         }
     }
 
-    if ($st.history_hint? | default false) and (current-menu).source? == (history-first-source) {
+    # Closures compare equal by their code, whatever they captured.
+    if ($st.source? | default false) and (current-menu).source? == (completion-source modified) {
         set-menus [(current-menu | merge {source: null})]
     }
 
@@ -160,6 +171,7 @@ export def status []: nothing -> record {
         completions: ($env.config.completions | select quick partial persistent_menus)
         selection_style: ($env.config.color_config.selection? | default null)
         history_hint: ($st.history_hint? | default false)
+        path_sort: ($st.path_sort? | default null)
         menu: $MENU
         auto_menu: $AUTO_MENU
     }

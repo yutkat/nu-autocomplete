@@ -64,6 +64,7 @@ nu-autocomplete enable                               # letters, digits, ASCII sy
 nu-autocomplete enable --trigger space               # only Space opens the menu
 nu-autocomplete enable --accept-keys [enter ctrl+y]  # choose the keys that accept a candidate
 nu-autocomplete enable --no-history-hint             # no history entry as the first candidate
+nu-autocomplete enable --path-sort alphabetical      # list paths in Nushell's order instead of newest first
 nu-autocomplete status                               # current state, accept keys, skipped keys
 nu-autocomplete disable                              # remove the keybindings and restore settings
 ```
@@ -73,19 +74,31 @@ Running `enable` again replaces the previous installation without duplicates.
 `completions.persistent_menus` to `false` and `color_config.selection` to
 `{attr: n}`; `disable` restores them unless you changed them in the meantime.
 
+### Path order
+
+When the menu lists the contents of a directory, that is, the last component
+of the path is still empty (`ls `, `ls ~/Downloads/`), the newest modified
+files and directories come first. Once you type part of a name, Nushell's own
+order applies again. `enable --path-sort alphabetical` keeps Nushell's order
+everywhere.
+
+`enable` does this by giving `ide_completion_menu` and `nu_autocomplete_menu`
+a `source` that reorders the usual completions. It is skipped if
+`ide_completion_menu` already has a `source` of its own, and `disable`
+removes the source again.
+
 ### History hint
 
 Reedline hides its history hint (the grey rest of a previous command) while
 a menu is open, which is almost always with nu-autocomplete. With
-`$env.config.history.file_format = "sqlite"`, `enable` therefore gives
-`ide_completion_menu` and `nu_autocomplete_menu` a `source` that lists the
-newest history entry extending the line as the first candidate (described as
-`history`), followed by the usual completions. Accepting it replaces
-everything before the cursor.
+`$env.config.history.file_format = "sqlite"`, the same `source` therefore
+lists the newest history entry extending the line as the first candidate
+(described as `history`), followed by the usual completions. Accepting it
+replaces everything before the cursor.
 
-`enable --no-history-hint` turns this off. It is also skipped if
-`ide_completion_menu` already has a `source` of its own, and `disable`
-removes the source again. Plaintext history is not supported.
+`enable --no-history-hint` turns this off. Like the path order, it is skipped
+if `ide_completion_menu` already has a `source` of its own. Plaintext history
+is not supported.
 
 To keep shell startup fast, `enable` caches the keybindings it generates in
 `$nu.cache-dir/nu-autocomplete`. The cache is rebuilt automatically when its

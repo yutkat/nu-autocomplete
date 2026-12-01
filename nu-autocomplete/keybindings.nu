@@ -300,18 +300,52 @@ export def auto-menu []: record -> record {
     $menu | upsert name $AUTO_MENU | upsert style ($style | upsert selected_text $text | upsert selected_match_text ($style.match_text? | default $text))
 }
 
-# Menu source that lists the newest entry of the SQLite history at `path`
-# (default: `$nu.history-path`, read on each call) extending the line before
-# the usual completions. At autoload time `$nu.history-path` is not yet the
-# configured path. Reedline hides its history hint while a menu is open, so
-# this brings the hint back as the first candidate. A source replaces the
-# built-in completer, so the rest comes from `commandline complete`.
-export def history-first-source [path?: string]: nothing -> closure {
+# Path candidates for a path whose last component is empty (`ls `,
+# `ls ~/Downloads/`), newest modified first; other candidates are returned as
+# they are. Candidates whose time cannot be read go last in their order.
+#
+# This runs on each keystroke, so the times come from one listing of the
+# token's directory and are looked up column-wise: for 500 files, `ls -D` of
+# every candidate takes ~30ms and a lookup closure per candidate ~4ms.
+def sort-by-modified [line: string]: list -> list {
+    let candidates = $in
+    if ($candidates | is-empty) or ($candidates | get --optional kind | uniq | any {|k| $k not-in [file directory] }) {
+        return $candidates
+    }
+    let span = $candidates.0.span
+    let token = $line | str substring $span.start..<$span.end | str replace --regex "^[`\"']" ""
+    if $token != "" and not ($token ends-with "/") {
+        return $candidates
+    }
+    try {
+        let times = ls --all --short-names ($token | path expand --no-symlink) | select name modified | into int modified | transpose --header-row --as-record
+        let names = $candidates | get value | str replace --regex "^[`\"'](.*)[`\"']$" '$1' | str trim --right --char "/" | path basename
+        # The smallest int puts candidates missing from the listing last.
+        let keys = $times | select --optional ...$names | values | wrap key | default (-9223372036854775808) key | get key
+        # `select` drops repeated names; `zip` would then drop candidates.
+        if ($keys | length) != ($candidates | length) {
+            return $candidates
+        }
+        # `sort-by --reverse` reverses a stable ascending sort, so reversing
+        # the input first keeps ties in their order.
+        $candidates | zip $keys | reverse | sort-by --reverse 1 | each {|pair| $pair.0 }
+    } catch { $candidates }
+}
+
+# Menu source for both menus. A source replaces the built-in completer, so
+# the candidates come from `commandline complete`; with `path_sort`
+# 'modified', path candidates for an empty last component are listed newest
+# first (see `sort-by-modified`). With `--history-hint`, the newest entry of
+# the SQLite history at `path` (default: `$nu.history-path`, read on each
+# call) extending the line comes first. At autoload time `$nu.history-path` is
+# not yet the configured path. Reedline hides its history hint while a menu
+# is open, so this brings the hint back as the first candidate.
+export def completion-source [path_sort: string, path?: string, --history-hint]: nothing -> closure {
     {|buffer, place|
         let position = $place.cursor
         let line = $buffer | str substring ..<$position
         # Like the hint, only at the end of the line; accepting replaces the whole line.
-        let hint = if $position != ($buffer | str length) or ($line | str trim | is-empty) { [] } else {
+        let hint = if not $history_hint or $position != ($buffer | str length) or ($line | str trim | is-empty) { [] } else {
             # Query SQLite directly: `history` loads every entry, which takes ~70ms per keystroke.
             try {
                 open ($path | default $nu.history-path)
@@ -319,7 +353,8 @@ export def history-first-source [path?: string]: nothing -> closure {
                 | each {|row| {value: $row.command_line, description: history, span: {start: 0, end: $position}} }
             } catch { [] }
         }
-        $hint ++ ($line | commandline complete --detailed)
+        let completions = $line | commandline complete --detailed
+        $hint ++ (if $path_sort == modified { $completions | sort-by-modified $line } else { $completions })
     }
 }
 

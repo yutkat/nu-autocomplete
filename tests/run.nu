@@ -393,13 +393,75 @@ def "test history source lists the newest extending entry first" [] {
         let db = $dir | path join history.sqlite3
         [[id command_line]; [1 "git commit -m old"] [2 "git checkout main"] [3 "git commit -m new"] [4 "git c"]]
         | into sqlite $db --table-name history
-        let source = history-first-source $db
+        let source = completion-source alphabetical $db --history-hint
         let candidates = do $source "git c" {cursor: 5}
         assert equal ($candidates | first) {value: "git commit -m new", description: history, span: {start: 0, end: 5}}
         assert equal ($candidates | history-hints | length) 1
         assert equal (do $source "git commit -m new" {cursor: 17} | history-hints) [] "an equal entry is no hint"
         assert equal (do $source "  " {cursor: 2} | history-hints) [] "no hint on a blank line"
-        assert equal (do (history-first-source ($dir | path join missing.sqlite3)) "git c" {cursor: 5} | history-hints) []
+        assert equal (do (completion-source alphabetical ($dir | path join missing.sqlite3) --history-hint) "git c" {cursor: 5} | history-hints) []
+    }
+}
+
+# Files and a directory in `dir` with known modification times (newest:
+# `old dir/`, `b`, then `a` and `c` with the same time).
+def make-dated-tree [dir: string]: nothing -> nothing {
+    mkdir ($dir | path join "old dir")
+    for f in [[path date]; ["old dir/x" "2024-01-01"] ["old dir/y" "2025-01-01"] [a "2021-01-01"] [b "2023-01-01"] [c "2021-01-01"] ["old dir" "2026-01-01"]] {
+        ^touch -d $f.date ($dir | path join $f.path)
+    }
+}
+
+# Run a source made by `completion-source` on `line`, with the cursor at its end.
+def complete-with [source: closure, line: string]: nothing -> list {
+    do $source $line {cursor: ($line | str length)}
+}
+
+# The file names of path candidates, without quotes or a trailing slash.
+def path-names []: list -> list {
+    each {|c| $c.display_override? | default $c.value | path basename }
+}
+
+# `commandline complete` resolves relative paths against the directory nu
+# started in, not `$env.PWD`, so the checks below use absolute paths.
+def "test path source lists path candidates newest first" [] {
+    with-temp-dir {|dir|
+        let tree = $dir | path join tree
+        make-dated-tree $tree
+        let source = completion-source modified
+        assert equal (complete-with $source $"ls ($tree)/" | path-names) ["old dir" b a c]
+        assert equal (complete-with $source $"ls `($tree)/old dir/" | path-names) [y x]
+        # The history hint stays first.
+        let db = $dir | path join history.sqlite3
+        [[id command_line]; [1 $"ls ($tree)/a"]] | into sqlite $db --table-name history
+        let hinted = complete-with (completion-source modified $db --history-hint) $"ls ($tree)/"
+        assert equal ($hinted | first | get value) $"ls ($tree)/a"
+        assert equal ($hinted | skip 1 | path-names) ["old dir" b a c]
+        # A bare `ls ` lists the current directory.
+        cd $tree
+        let script = $"use ($ROOT | path join nu-autocomplete keybindings.nu | to nuon) completion-source
+            do \(completion-source modified\) 'ls ' {cursor: 3} | get value | to nuon"
+        assert equal (^$nu.current-exe -n -c $script | from nuon) ["`old dir/`" b a c]
+    }
+}
+
+def "test path source keeps the order after a name prefix" [] {
+    with-temp-dir {|dir|
+        make-dated-tree $dir
+        touch ($dir | path join "old file")
+        for line in [$"ls ($dir)/ol" $"ls `($dir)/old dir/y"] {
+            assert equal (complete-with (completion-source modified) $line) ($line | commandline complete --detailed) $line
+        }
+    }
+}
+
+def "test alphabetical path sort keeps the order" [] {
+    with-temp-dir {|dir|
+        make-dated-tree $dir
+        let line = $"ls ($dir)/"
+        let candidates = complete-with (completion-source alphabetical) $line
+        assert equal $candidates ($line | commandline complete --detailed)
+        assert equal ($candidates | path-names) [a b c "old dir"]
     }
 }
 
@@ -639,10 +701,32 @@ def --env set-menu-source [source: any]: nothing -> nothing {
 def --env "test enable keeps the other menus" [] {
     $env.config.history.file_format = "plaintext"
     let before = $env.config.menus
-    nu-autocomplete enable
+    nu-autocomplete enable --path-sort alphabetical
     assert equal ($env.config.menus | where name != nu_autocomplete_menu) $before
     assert equal (menu-source ide_completion_menu) null
     assert equal (nu-autocomplete status | get history_hint) false
+    assert equal (nu-autocomplete status | get path_sort) alphabetical
+}
+
+def --env "test plaintext history adds the path source and disable removes it" [] {
+    $env.config.history.file_format = "plaintext"
+    let before = $env.config.menus
+    nu-autocomplete enable
+    assert equal (menu-source ide_completion_menu) (completion-source modified)
+    assert equal (menu-source nu_autocomplete_menu) (completion-source modified)
+    assert equal (nu-autocomplete status | select history_hint path_sort) {history_hint: false, path_sort: modified}
+    nu-autocomplete disable
+    assert equal ($env.config.menus | where name != nu_autocomplete_menu) $before
+}
+
+def --env "test enable rejects an unknown path sort without changes" [] {
+    nu-autocomplete enable
+    let before = $env.config
+    let before_state = $env.__NU_AUTOCOMPLETE
+    let msg = try { nu-autocomplete enable --path-sort newest; null } catch {|e| $e.msg }
+    assert equal $msg "unknown path sort 'newest'; expected 'modified' or 'alphabetical'"
+    assert equal $env.config $before
+    assert equal $env.__NU_AUTOCOMPLETE $before_state
 }
 
 def --env "test sqlite history adds the history source and disable removes it" [] {
@@ -650,7 +734,7 @@ def --env "test sqlite history adds the history source and disable removes it" [
     let before = $env.config.menus
     nu-autocomplete enable
     nu-autocomplete enable
-    let ours = history-first-source
+    let ours = completion-source modified
     assert equal (menu-source ide_completion_menu) $ours
     assert equal (menu-source nu_autocomplete_menu) $ours
     assert equal (nu-autocomplete status | get history_hint) true
@@ -661,13 +745,13 @@ def --env "test sqlite history adds the history source and disable removes it" [
 def --env "test enable without the history hint leaves the menu source unset" [] {
     $env.config.history.file_format = "sqlite"
     let before = $env.config.menus
-    nu-autocomplete enable --no-history-hint
+    nu-autocomplete enable --no-history-hint --path-sort alphabetical
     assert equal ($env.config.menus | where name != nu_autocomplete_menu) $before
     assert equal (menu-source nu_autocomplete_menu) null
     assert equal (nu-autocomplete status | get history_hint) false
     nu-autocomplete enable
-    assert equal (menu-source ide_completion_menu) (history-first-source)
-    nu-autocomplete enable --no-history-hint
+    assert equal (menu-source ide_completion_menu) (completion-source modified)
+    nu-autocomplete enable --no-history-hint --path-sort alphabetical
     assert equal ($env.config.menus | where name != nu_autocomplete_menu) $before
 }
 
@@ -719,6 +803,9 @@ const TESTS = [
     "test backspace event runs the previous backspace once"
     "test auto menu hides the selection"
     "test history source lists the newest extending entry first"
+    "test path source lists path candidates newest first"
+    "test path source keeps the order after a name prefix"
+    "test alphabetical path sort keeps the order"
     "test accept event reopens the menu only after an accept"
     "test generated bindings are named, scoped to emacs and vi insert"
     "test generated uppercase binding inserts the uppercase char"
@@ -759,6 +846,8 @@ const TESTS = [
     "test disable keeps a selection style the user set after enable"
     "test disable keeps keybindings the user added after enable"
     "test enable keeps the other menus"
+    "test plaintext history adds the path source and disable removes it"
+    "test enable rejects an unknown path sort without changes"
     "test sqlite history adds the history source and disable removes it"
     "test enable without the history hint leaves the menu source unset"
     "test enable keeps a menu source the user set before"
@@ -784,6 +873,9 @@ def run-test [name: string]: nothing -> any {
             "test backspace event runs the previous backspace once" => { test backspace event runs the previous backspace once }
             "test auto menu hides the selection" => { test auto menu hides the selection }
             "test history source lists the newest extending entry first" => { test history source lists the newest extending entry first }
+            "test path source lists path candidates newest first" => { test path source lists path candidates newest first }
+            "test path source keeps the order after a name prefix" => { test path source keeps the order after a name prefix }
+            "test alphabetical path sort keeps the order" => { test alphabetical path sort keeps the order }
             "test accept event reopens the menu only after an accept" => { test accept event reopens the menu only after an accept }
             "test generated bindings are named, scoped to emacs and vi insert" => { test generated bindings are named, scoped to emacs and vi insert }
             "test generated uppercase binding inserts the uppercase char" => { test generated uppercase binding inserts the uppercase char }
@@ -824,6 +916,8 @@ def run-test [name: string]: nothing -> any {
             "test disable keeps a selection style the user set after enable" => { test disable keeps a selection style the user set after enable }
             "test disable keeps keybindings the user added after enable" => { test disable keeps keybindings the user added after enable }
             "test enable keeps the other menus" => { test enable keeps the other menus }
+            "test plaintext history adds the path source and disable removes it" => { test plaintext history adds the path source and disable removes it }
+            "test enable rejects an unknown path sort without changes" => { test enable rejects an unknown path sort without changes }
             "test sqlite history adds the history source and disable removes it" => { test sqlite history adds the history source and disable removes it }
             "test enable without the history hint leaves the menu source unset" => { test enable without the history hint leaves the menu source unset }
             "test enable keeps a menu source the user set before" => { test enable keeps a menu source the user set before }
